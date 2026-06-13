@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Система циклической записи видео с GoPro 13 на Raspberry Pi 5.
-Записывает 30-минутные сегменты и отправляет на удаленный сервер.
+Длительность сегментов настраивается в config.py (SEGMENT_MINUTES).
 """
 
 import threading
@@ -9,7 +9,10 @@ import time
 import signal
 import sys
 import os
-from config import VIDEO_DIR
+from config import (
+    VIDEO_DIR, SEGMENT_MINUTES, VIDEO_BITRATE, 
+    EXPECTED_SIZE_GB, SERVER_URL
+)
 from gopro_interface import GoProInterface
 from recorder import Recorder
 from uploader import Uploader
@@ -25,46 +28,53 @@ class GoProRecorder:
         self.recorder_thread = None
         self.uploader_thread = None
         self.running = False
+        self.start_time = None
 
-        # Обработка сигналов завершения
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
     def _signal_handler(self, signum, frame):
         """Корректное завершение при получении сигнала"""
-        print("\nПолучен сигнал завершения...")
+        print("\nЗавершение работы...")
         self.stop()
         sys.exit(0)
 
     def initialize(self):
         """Инициализация всех компонентов"""
-        print("=" * 50)
-        print("Инициализация системы записи GoPro 13")
-        print("=" * 50)
+        print("=" * 60)
+        print("  GoPro 13 → Raspberry Pi 5 Recorder")
+        print("=" * 60)
+        print(f"  Сегменты: {SEGMENT_MINUTES} минут")
+        print(f"  Битрейт:  {VIDEO_BITRATE}")
+        print(f"  Размер:   ~{EXPECTED_SIZE_GB} GB на сегмент")
+        print(f"  Сервер:   {SERVER_URL}")
+        print("=" * 60)
 
-        # Создаем директорию для видео
         os.makedirs(VIDEO_DIR, exist_ok=True)
-        print(f"Директория видео: {VIDEO_DIR}")
+        print(f"\nВидео: {VIDEO_DIR}")
 
-        # Инициализация GoPro
         print("Подключение к GoPro...")
         self.gopro = GoProInterface()
 
         retries = 0
         while not self.gopro.initialize() and retries < 10:
-            print(f"Ожидание камеры... попытка {retries + 1}/10")
+            print(f"  Попытка {retries + 1}/10...")
             time.sleep(3)
             retries += 1
 
         if not self.gopro.connected:
-            print("Не удалось подключиться к GoPro. Проверьте USB соединение.")
+            print("\nНе удалось подключиться к GoPro.")
+            print("Проверьте:")
+            print("  1. USB-кабель (должен быть data-кабель)")
+            print("  2. Камера включена")
+            print("  3. Выполните: lsusb | grep GoPro")
             return False
 
-        print("GoPro подключена успешно")
+        print("GoPro подключена ✓")
 
-        # Инициализация рекордера и загрузчика
         self.recorder = Recorder(self.gopro)
         self.uploader = Uploader()
+        self.start_time = time.time()
 
         return True
 
@@ -76,32 +86,28 @@ class GoProRecorder:
 
         self.running = True
 
-        # Запуск потока записи
         self.recorder_thread = threading.Thread(
             target=self.recorder.start_continuous_recording,
             name="Recorder"
         )
         self.recorder_thread.daemon = True
         self.recorder_thread.start()
-        print("Поток записи запущен")
+        print("\nЗапись запущена")
 
-        # Небольшая задержка перед запуском отправки
         time.sleep(5)
 
-        # Запуск потока отправки
         self.uploader_thread = threading.Thread(
             target=self.uploader.watch_and_upload,
             name="Uploader"
         )
         self.uploader_thread.daemon = True
         self.uploader_thread.start()
-        print("Поток отправки запущен")
+        print("Отправка запущена")
 
-        print("-" * 50)
+        print("\n" + "-" * 60)
         print("Система работает. Ctrl+C для остановки")
-        print("-" * 50)
+        print("-" * 60 + "\n")
 
-        # Основной цикл мониторинга
         try:
             while self.running:
                 self._print_status()
@@ -113,24 +119,31 @@ class GoProRecorder:
     def _print_status(self):
         """Вывод статуса системы"""
         try:
-            disk_usage = self._get_disk_usage()
-            print(f"[Статус] Диск: {disk_usage}% | "
-                  f"GoPro: {'OK' if self.gopro.is_connected() else 'Нет связи'}")
+            uptime = time.time() - self.start_time
+            hours = int(uptime // 3600)
+            minutes = int((uptime % 3600) // 60)
+            
+            disk_free = self._get_free_space()
+            gopro_status = "✓" if self.gopro.is_connected() else "✗"
+            
+            print(f"[{hours:02d}:{minutes:02d}] "
+                  f"Диск: {disk_free} GB свободно | "
+                  f"GoPro: {gopro_status}")
         except Exception:
             pass
 
-    def _get_disk_usage(self):
-        """Использование дискового пространства"""
+    def _get_free_space(self):
+        """Свободное место в GB"""
         try:
             stat = os.statvfs(VIDEO_DIR)
-            used_percent = 100 - (stat.f_bavail * 100 / stat.f_blocks)
-            return f"{used_percent:.1f}"
+            free_gb = (stat.f_bavail * stat.f_frsize) / (1024**3)
+            return f"{free_gb:.0f}"
         except Exception:
             return "?"
 
     def stop(self):
         """Остановка всех процессов"""
-        print("Завершение работы...")
+        print("\nЗавершение работы...")
         self.running = False
 
         if self.recorder:
@@ -145,7 +158,7 @@ def main():
     if recorder_system.initialize():
         recorder_system.start()
     else:
-        print("Ошибка инициализации. Проверьте подключение GoPro.")
+        print("\nОшибка инициализации.")
         sys.exit(1)
 
 

@@ -3,44 +3,62 @@ import subprocess
 import time
 import glob
 from datetime import datetime
-from config import VIDEO_DIR, SEGMENT_DURATION, VIDEO_BITRATE
+from config import VIDEO_DIR, SEGMENT_DURATION, SEGMENT_MINUTES, VIDEO_BITRATE
 
 
 class Recorder:
     """
-    Захват видеопотока с GoPro сегментами по 30 минут.
+    Захват видеопотока с GoPro сегментами настраиваемой длительности.
     Использует аппаратное кодирование RPi5 для минимальной нагрузки на CPU.
     """
 
     def __init__(self, gopro_interface):
         self.gopro = gopro_interface
         self.current_process = None
+        self.segment_count = 0
         os.makedirs(VIDEO_DIR, exist_ok=True)
+        
+        print(f"Рекордер инициализирован: сегменты по {SEGMENT_MINUTES} минут")
+        print(f"Битрейт: {VIDEO_BITRATE}, "
+              f"примерный размер сегмента: {self._estimate_size()} GB")
+
+    def _estimate_size(self):
+        """Расчет примерного размера файла"""
+        bitrate_mbps = int(VIDEO_BITRATE.rstrip('M'))
+        size_gb = (bitrate_mbps * SEGMENT_DURATION) / (8 * 1024)
+        return round(size_gb, 1)
 
     def start_continuous_recording(self):
         """Непрерывная циклическая запись сегментами"""
         while True:
             try:
-                # Проверяем соединение с GoPro
                 if not self.gopro.is_connected():
                     print("Потеряно соединение с GoPro, ожидание...")
                     time.sleep(5)
                     continue
 
-                # Формируем имя файла с временной меткой
+                self.segment_count += 1
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                output_file = os.path.join(VIDEO_DIR, f"segment_{timestamp}.mp4")
+                output_file = os.path.join(
+                    VIDEO_DIR, 
+                    f"segment_{self.segment_count:04d}_{timestamp}_{SEGMENT_MINUTES}min.mp4"
+                )
 
-                print(f"Начало записи: {output_file}")
+                print(f"\n[{datetime.now().strftime('%H:%M:%S')}] "
+                      f"Сегмент #{self.segment_count} ({SEGMENT_MINUTES} мин) "
+                      f"→ {os.path.basename(output_file)}")
+                
+                start_time = time.time()
                 self._record_segment(output_file)
+                elapsed = time.time() - start_time
 
-                # Проверяем результат
                 if os.path.exists(output_file):
                     size_mb = os.path.getsize(output_file) / (1024 * 1024)
-                    print(f"Сегмент готов: {size_mb:.1f} MB")
+                    print(f"✓ Готово за {elapsed:.0f}с: {size_mb:.1f} MB "
+                          f"({size_mb/1024:.1f} GB)")
                     self._cleanup_old_segments(output_file)
                 else:
-                    print("Ошибка: файл не создан")
+                    print("✗ Ошибка: файл не создан")
 
             except Exception as e:
                 print(f"Ошибка записи: {e}")
@@ -49,19 +67,23 @@ class Recorder:
     def _record_segment(self, output_path):
         """
         Захват UDP стрима с аппаратным кодированием.
-        h264_v4l2m2m использует аппаратный энкодер RPi5.
+        Использует таймаут с запасом для надежности.
         """
         stream_url = self.gopro.get_stream_url()
+        
+        # Таймаут с запасом 10% на случай задержек
+        timeout = int(SEGMENT_DURATION * 1.1) + 10
 
         cmd = [
             "ffmpeg",
-            "-i", stream_url,              # UDP стрим с GoPro
-            "-c:v", "h264_v4l2m2m",        # Аппаратный энкодер RPi5
-            "-b:v", VIDEO_BITRATE,          # Битрейт видео
-            "-preset", "ultrafast",         # Минимальная задержка
-            "-t", str(SEGMENT_DURATION),    # Длительность сегмента
-            "-y",                           # Перезаписывать
-            "-fflags", "+genpts",           # Генерация временных меток
+            "-loglevel", "error",           # Только ошибки в лог
+            "-i", stream_url,                # UDP стрим с GoPro
+            "-c:v", "h264_v4l2m2m",          # Аппаратный энкодер RPi5
+            "-b:v", VIDEO_BITRATE,           # Битрейт из конфига
+            "-preset", "ultrafast",          # Минимальная задержка
+            "-t", str(SEGMENT_DURATION),     # Длительность из конфига
+            "-y",                            # Перезаписывать
+            "-fflags", "+genpts",            # Генерация временных меток
             "-avoid_negative_ts", "make_zero",
             output_path
         ]
@@ -73,9 +95,9 @@ class Recorder:
         )
 
         try:
-            self.current_process.wait(timeout=SEGMENT_DURATION + 30)
+            self.current_process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            print("Принудительное завершение записи сегмента")
+            print(f"⚠ Принудительное завершение (превышен таймаут {timeout}с)")
             self.current_process.terminate()
             try:
                 self.current_process.wait(timeout=5)
@@ -84,17 +106,28 @@ class Recorder:
                 self.current_process.wait()
 
     def _cleanup_old_segments(self, keep_file):
-        """Удаление всех сегментов кроме указанного"""
-        segments = glob.glob(os.path.join(VIDEO_DIR, "segment_*.mp4"))
+        """Удаление старых сегментов, кроме указанного"""
+        segments = sorted(glob.glob(os.path.join(VIDEO_DIR, "segment_*_*min.mp4")))
+        
+        deleted = 0
         for segment in segments:
             if segment != keep_file:
                 try:
                     os.remove(segment)
-                    print(f"Удален старый сегмент: {os.path.basename(segment)}")
+                    deleted += 1
                 except OSError:
                     pass
+        
+        if deleted:
+            print(f"  Очищено: {deleted} старых сегментов")
 
     def stop(self):
         """Остановка текущей записи"""
         if self.current_process and self.current_process.poll() is None:
+            print("Останавливаем текущую запись...")
             self.current_process.terminate()
+            try:
+                self.current_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.current_process.kill()
+                self.current_process.wait()
