@@ -2,55 +2,61 @@ import subprocess
 import time
 import requests
 import os
-import socket
+import glob
+from config import GOPRO_IP, GOPRO_STREAM_PORT
 
 
 class GoProInterface:
-    """
-    Работа с GoPro 13 через USB Ethernet + HTTP API + UDP стрим.
-    GoPro подключается по USB и эмулирует сетевое устройство.
-    """
-
-    def __init__(self, gopro_ip="172.29.129.51", stream_port=8554):
-        self.gopro_ip = gopro_ip
-        self.stream_port = stream_port
+    def __init__(self, mode):
+        self.mode = mode
+        self.gopro_ip = GOPRO_IP
+        self.stream_port = GOPRO_STREAM_PORT
         self.connected = False
+        self.recording = False
 
     def initialize(self):
-        """Настройка USB сети и запуск стрима на GoPro"""
+        if self.mode == "sd_download":
+            return self._init_sd()
+        elif self.mode == "usb_stream":
+            return self._init_usb()
+        return False
+
+    def _init_sd(self):
+        print("Поиск GoPro (MTP режим)...")
+        for i in range(15):
+            if self._check_mtp():
+                self.connected = True
+                return True
+            time.sleep(2)
+        return False
+
+    def _check_mtp(self):
         try:
-            # Ждем появления сетевого интерфейса usb0
-            if not self._wait_for_interface("usb0", timeout=15):
-                print("Интерфейс usb0 не появился")
-                return False
-
-            # Настраиваем IP на usb0
-            self._configure_usb0()
-
-            # Проверяем доступность GoPro
-            if not self._ping_gopro():
-                print("GoPro не отвечает")
-                return False
-
-            self.connected = True
-
-            # Запускаем стрим на GoPro
-            self._start_stream()
-            return True
-
-        except Exception as e:
-            print(f"Ошибка инициализации GoPro: {e}")
+            r = subprocess.run(
+                ["gphoto2", "--auto-detect"],
+                capture_output=True, text=True, timeout=5
+            )
+            return "GoPro" in r.stdout or "HERO" in r.stdout
+        except Exception:
             return False
 
+    def _init_usb(self):
+        if not self._wait_for_interface("usb0", 15):
+            return False
+        self._configure_usb0()
+        if self._ping_gopro():
+            self._start_stream()
+            self.connected = True
+            return True
+        return False
+
     def _wait_for_interface(self, interface, timeout):
-        """Ожидание появления сетевого интерфейса после подключения USB"""
         start = time.time()
         while time.time() - start < timeout:
             try:
                 subprocess.check_call(
                     ["ip", "link", "show", interface],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                 )
                 return True
             except subprocess.CalledProcessError:
@@ -58,66 +64,128 @@ class GoProInterface:
         return False
 
     def _configure_usb0(self):
-        """Назначение IP адреса на интерфейсе usb0"""
         try:
             result = subprocess.run(
                 ["ip", "-4", "addr", "show", "usb0"],
                 capture_output=True, text=True
             )
-
-            # Назначаем IP только если его еще нет
             if "172.29.129" not in result.stdout:
                 subprocess.run(
                     ["sudo", "ip", "addr", "add", "172.29.129.1/24", "dev", "usb0"],
-                    check=True
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                 )
                 subprocess.run(
                     ["sudo", "ip", "link", "set", "usb0", "up"],
-                    check=True
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                 )
                 time.sleep(2)
-
-        except subprocess.CalledProcessError as e:
-            print(f"Ошибка настройки usb0: {e}")
-            raise
+        except subprocess.CalledProcessError:
+            pass
 
     def _ping_gopro(self):
-        """Проверка доступности GoPro по сети"""
         try:
-            response = subprocess.run(
-                ["ping", "-c", "3", "-W", "2", self.gopro_ip],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10
+            r = subprocess.run(
+                ["ping", "-c", "2", "-W", "2", self.gopro_ip],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
-            return response.returncode == 0
-        except (subprocess.TimeoutExpired, Exception):
+            return r.returncode == 0
+        except Exception:
             return False
 
     def _start_stream(self):
-        """Запуск видеопотока на GoPro через HTTP API"""
         try:
-            # Включаем стриминг
-            response = requests.get(
-                f"http://{self.gopro_ip}/gp/gpControl/execute?"
-                "p1=gpStream&c1=restart",
+            requests.get(
+                f"http://{self.gopro_ip}/gp/gpControl/execute?p1=gpStream&c1=restart",
                 timeout=5
             )
-
-            if response.status_code == 200:
-                print("Стрим на GoPro запущен")
-            else:
-                print(f"Ошибка запуска стрима: HTTP {response.status_code}")
-
             time.sleep(3)
-
-        except requests.exceptions.RequestException as e:
-            print(f"Ошибка HTTP запроса к GoPro: {e}")
+        except Exception:
+            pass
 
     def get_stream_url(self):
-        """Возвращает URL для захвата видеопотока"""
         return f"udp://@{self.gopro_ip}:{self.stream_port}"
 
     def is_connected(self):
-        """Проверка активности соединения"""
+        if self.mode == "sd_download":
+            return self.connected
         return self.connected and self._ping_gopro()
+
+    def start_recording(self):
+        try:
+            r = requests.get(
+                f"http://{self.gopro_ip}/gp/gpControl/command/shutter?p=1",
+                timeout=5
+            )
+            if r.status_code == 200:
+                self.recording = True
+                return True
+        except Exception:
+            pass
+        return False
+
+    def stop_recording(self):
+        try:
+            r = requests.get(
+                f"http://{self.gopro_ip}/gp/gpControl/command/shutter?p=0",
+                timeout=5
+            )
+            if r.status_code == 200:
+                self.recording = False
+                time.sleep(3)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def download_last_video(self, output_dir):
+        try:
+            result = subprocess.run(
+                ["gphoto2", "--list-files"],
+                capture_output=True, text=True, timeout=10
+            )
+            files = self._parse_gphoto_output(result.stdout)
+            video_files = [f for f in files if f['name'].upper().endswith('.MP4')]
+
+            if not video_files:
+                return None
+
+            last_file = video_files[-1]
+            print(f"Скачивание: {last_file['name']}")
+
+            subprocess.run(
+                ["gphoto2", "--get-file", str(last_file['index'])],
+                capture_output=True, timeout=300,
+                cwd=output_dir
+            )
+
+            downloaded = glob.glob(os.path.join(output_dir, "*.MP4"))
+            if downloaded:
+                latest = max(downloaded, key=os.path.getctime)
+                timestamp = time.strftime("%Y%m%d_%H%M%S")
+                final_path = os.path.join(output_dir, f"gopro_5.3K_{timestamp}.MP4")
+                os.rename(latest, final_path)
+
+                subprocess.run(
+                    ["gphoto2", "--delete-file", str(last_file['index'])],
+                    capture_output=True, timeout=5
+                )
+                return final_path
+        except Exception as e:
+            print(f"Ошибка скачивания: {e}")
+        return None
+
+    def _parse_gphoto_output(self, output):
+        files = []
+        for line in output.split('\n'):
+            if line.startswith('#'):
+                parts = line.split()
+                if len(parts) >= 3:
+                    try:
+                        files.append({
+                            'index': int(parts[0].strip('#')),
+                            'name': parts[1],
+                            'size': parts[2]
+                        })
+                    except ValueError:
+                        pass
+        return files
