@@ -3,19 +3,18 @@ import time
 import signal
 import sys
 import os
-from config import VIDEO_DIR, CAPTURE_MODE, MODE, SEGMENT_MINUTES, EXPECTED_SIZE_GB, SERVER_URL
+from config import VIDEO_DIR, CAPTURE_MODE, MODE, SEGMENT_MINUTES, EXPECTED_SIZE_GB, STORAGE_TYPE
 from gopro_interface import GoProInterface
 from recorder import Recorder
-from uploader import Uploader
+from uploader import UploadWatcher
 
 
 class App:
     def __init__(self):
         self.gopro = None
         self.recorder = None
-        self.uploader = None
+        self.watcher = None
         self._running = False
-        self._lock = threading.Lock()
 
     def run(self):
         self._print_banner()
@@ -23,24 +22,26 @@ class App:
 
         self.gopro = GoProInterface(mode=CAPTURE_MODE)
         if not self.gopro.initialize():
-            print("GoPro не найдена")
+            print("GoPro не найдена. Проверьте подключение.")
             sys.exit(1)
 
         print("GoPro подключена\n")
 
         self.recorder = Recorder(self.gopro)
-        self.uploader = Uploader()
+        self.watcher = UploadWatcher()
 
         signal.signal(signal.SIGINT, self._handle_signal)
         signal.signal(signal.SIGTERM, self._handle_signal)
 
         t1 = threading.Thread(target=self.recorder.start_continuous_recording, daemon=True)
-        t2 = threading.Thread(target=self.uploader.watch_and_upload, daemon=True)
+        t2 = threading.Thread(target=self.watcher.run, daemon=True)
 
         self._running = True
         t1.start()
-        time.sleep(5)
+        time.sleep(3)
         t2.start()
+
+        print("Работает. Ctrl+C для остановки.\n")
 
         while self._running:
             time.sleep(1)
@@ -54,18 +55,21 @@ class App:
     def _cleanup(self):
         if self.recorder:
             self.recorder.stop()
-        if self.uploader:
-            self.uploader.stop()
+        if self.watcher:
+            self.watcher.stop()
+        if self.gopro:
+            self.gopro.stop()
         print("Остановлено")
 
     def _print_banner(self):
         print("=" * 50)
-        print("  GoPro 13 Recorder")
+        print("  GoPro Recorder")
         print("=" * 50)
         print(f"  Режим:     {CAPTURE_MODE}")
         print(f"  Качество:  {MODE.get('resolution', '?')} {MODE.get('fps', '?')}fps")
         print(f"  Сегмент:   {SEGMENT_MINUTES} мин (~{EXPECTED_SIZE_GB} GB)")
-        print(f"  Сервер:    {SERVER_URL}")
+        print(f"  Хранилище: {STORAGE_TYPE}")
+        print(f"  Папка:     {VIDEO_DIR}")
         print("=" * 50)
 
 

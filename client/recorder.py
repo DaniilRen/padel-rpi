@@ -32,7 +32,7 @@ class Recorder:
                     time.sleep(5)
                     continue
 
-                self._wait_with_check(SEGMENT_DURATION)
+                self._sleep_with_check(SEGMENT_DURATION)
 
                 if not self.gopro.stop_recording():
                     print("Ошибка остановки записи")
@@ -40,11 +40,9 @@ class Recorder:
 
                 downloaded = self.gopro.download_last_video(VIDEO_DIR)
                 if downloaded:
-                    size_gb = os.path.getsize(downloaded) / (1024**3)
-                    print(f"Готово: {os.path.basename(downloaded)} ({size_gb:.2f} GB)")
-                    self._cleanup_old(downloaded)
-                else:
-                    print("Не удалось скачать файл")
+                    size_mb = os.path.getsize(downloaded) / (1024 * 1024)
+                    print(f"Готово: {os.path.basename(downloaded)} ({size_mb:.0f} MB)")
+                    self._cleanup(downloaded)
 
             except Exception as e:
                 print(f"Ошибка: {e}")
@@ -62,25 +60,17 @@ class Recorder:
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                 output = os.path.join(VIDEO_DIR, f"seg_{self.segment_count:04d}_{ts}.mp4")
 
-                print(f"\nСегмент #{self.segment_count} — стрим {SEGMENT_MINUTES} мин (1080p 50Mbps)")
+                print(f"\nСегмент #{self.segment_count} — стрим {SEGMENT_MINUTES} мин")
                 self._record_stream(output)
 
                 if os.path.exists(output):
-                    size_gb = os.path.getsize(output) / (1024**3)
-                    print(f"Готово: {size_gb:.2f} GB")
-                    self._cleanup_old(output)
+                    size_mb = os.path.getsize(output) / (1024 * 1024)
+                    print(f"Готово: {size_mb:.0f} MB")
+                    self._cleanup(output)
 
             except Exception as e:
                 print(f"Ошибка: {e}")
                 time.sleep(5)
-
-    def _wait_with_check(self, duration):
-        """Ожидание с проверкой флага остановки"""
-        interval = 1
-        elapsed = 0
-        while elapsed < duration and not self._stop_requested:
-            time.sleep(interval)
-            elapsed += interval
 
     def _record_stream(self, output_path):
         url = self.gopro.get_stream_url()
@@ -111,7 +101,13 @@ class Recorder:
                 self.current_process.kill()
                 self.current_process.wait()
 
-    def _cleanup_old(self, keep_file):
+    def _sleep_with_check(self, duration):
+        elapsed = 0
+        while elapsed < duration and not self._stop_requested:
+            time.sleep(1)
+            elapsed += 1
+
+    def _cleanup(self, keep_file):
         for f in glob.glob(os.path.join(VIDEO_DIR, "*")):
             if f != keep_file and os.path.isfile(f):
                 try:

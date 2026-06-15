@@ -68,24 +68,25 @@ sudo udevadm control --reload-rules
 * Активируйте окружение
 `source venv/bin/activate`
 
-* Запустите клиент
+* Запустите скрипт
 `python main.py`
 
 
 #### 6. Автозапуск (systemd service)
-* создать /etc/systemd/system/gopro-recorder.service
+
+`sudo nano /etc/systemd/system/gopro-recorder.service`:
 ```
 [Unit]
-Description=GoPro Video Recorder
+Description=GoPro Recorder
 After=network.target
 
 [Service]
 Type=simple
 User=pi
-WorkingDirectory=/home/pi/gopro-recorder/client
-Environment="SERVER_URL=http://your-server.com:5000"
-Environment="API_KEY=your-secret-api-key"
-Environment="VIDEO_DIR=/home/pi/gopro_videos"
+Environment="CAPTURE_MODE=usb_stream"
+Environment="SEGMENT_MINUTES=10"
+Environment="STORAGE_TYPE=yandex"
+Environment="YANDEX_TOKEN=ваш_токен"
 ExecStart=/home/pi/gopro-recorder/client/venv/bin/python /home/pi/gopro-recorder/client/main.py
 Restart=always
 RestartSec=10
@@ -96,9 +97,8 @@ WantedBy=multi-user.target
 
 * запустить сервис:
 ```
-sudo systemctl enable gopro-recorder.service
-sudo systemctl start gopro-recorder.service
-sudo systemctl status gopro-recorder.service
+sudo systemctl enable gopro-recorder
+sudo systemctl start gopro-recorder
 ```
 
 ### Проверка работы
