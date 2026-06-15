@@ -1,128 +1,134 @@
+# client/uploader.py
 import os
-import subprocess
 import time
 import glob
+import requests
 from datetime import datetime
-from config import VIDEO_DIR, SEGMENT_DURATION, SEGMENT_MINUTES, CAPTURE_MODE, MODE
+from config import VIDEO_DIR, STORAGE_TYPE, YANDEX_TOKEN, YANDEX_UPLOAD_DIR
 
 
-class Recorder:
-    def __init__(self, gopro):
-        self.gopro = gopro
-        self.mode = CAPTURE_MODE
-        self.segment_count = 0
-        self.current_process = None
+class BaseUploader:
+    def __init__(self):
         self._stop_requested = False
-        os.makedirs(VIDEO_DIR, exist_ok=True)
 
-    def start_continuous_recording(self):
-        if self.mode == "sd_download":
-            self._loop_sd()
-        elif self.mode == "usb_stream":
-            self._loop_usb()
-
-    def _loop_sd(self):
-        while not self._stop_requested:
-            try:
-                self.segment_count += 1
-                print(f"\nСегмент #{self.segment_count} — запись {SEGMENT_MINUTES} мин (5.3K 60fps)")
-
-                if not self.gopro.start_recording():
-                    print("Ошибка запуска записи")
-                    time.sleep(5)
-                    continue
-
-                self._sleep_with_check(SEGMENT_DURATION)
-
-                if not self.gopro.stop_recording():
-                    print("Ошибка остановки записи")
-                    continue
-
-                downloaded = self.gopro.download_last_video(VIDEO_DIR)
-                if downloaded:
-                    size_mb = os.path.getsize(downloaded) / (1024 * 1024)
-                    print(f"Готово: {os.path.basename(downloaded)} ({size_mb:.0f} MB)")
-                    self._cleanup(downloaded)
-
-            except Exception as e:
-                print(f"Ошибка: {e}")
-                time.sleep(5)
-
-    def _loop_usb(self):
-        while not self._stop_requested:
-            try:
-                if not self.gopro.is_connected():
-                    print("Нет связи с GoPro, ожидание...")
-                    time.sleep(5)
-                    continue
-
-                self.segment_count += 1
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                output = os.path.join(VIDEO_DIR, f"seg_{self.segment_count:04d}_{ts}.mp4")
-
-                print(f"\nСегмент #{self.segment_count} — стрим {SEGMENT_MINUTES} мин")
-                self._record_stream(output)
-
-                if os.path.exists(output):
-                    size_mb = os.path.getsize(output) / (1024 * 1024)
-                    print(f"Готово: {size_mb:.0f} MB")
-                    self._cleanup(output)
-
-            except Exception as e:
-                print(f"Ошибка: {e}")
-                time.sleep(5)
-
-    def _record_stream(self, output_path):
-        url = self.gopro.get_stream_url()
-        timeout = int(SEGMENT_DURATION * 1.2) + 10
-
-        cmd = [
-            "ffmpeg", "-loglevel", "error",
-            "-i", url,
-            "-c:v", MODE["encoder"],
-            "-b:v", MODE["bitrate"],
-            "-preset", "ultrafast",
-            "-t", str(SEGMENT_DURATION),
-            "-y",
-            output_path
-        ]
-
-        self.current_process = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-        )
-
-        try:
-            self.current_process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.current_process.terminate()
-            try:
-                self.current_process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.current_process.kill()
-                self.current_process.wait()
-
-    def _sleep_with_check(self, duration):
-        elapsed = 0
-        while elapsed < duration and not self._stop_requested:
-            time.sleep(1)
-            elapsed += 1
-
-    def _cleanup(self, keep_file):
-        for f in glob.glob(os.path.join(VIDEO_DIR, "*")):
-            if f != keep_file and os.path.isfile(f):
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+    def upload(self, file_path):
+        return True
 
     def stop(self):
         self._stop_requested = True
-        if self.gopro.recording:
-            self.gopro.stop_recording()
-        if self.current_process and self.current_process.poll() is None:
-            self.current_process.terminate()
+
+
+class YandexDiskUploader(BaseUploader):
+    def __init__(self):
+        super().__init__()
+        self.token = YANDEX_TOKEN
+        self.upload_dir = YANDEX_UPLOAD_DIR
+        self.headers = {"Authorization": f"OAuth {self.token}"}
+        self._ensure_dir()
+
+    def _ensure_dir(self):
+        try:
+            requests.put(
+                f"https://cloud-api.yandex.net/v1/disk/resources?path={self.upload_dir}",
+                headers=self.headers, timeout=10
+            )
+        except Exception:
+            pass
+
+    def upload(self, file_path):
+        filename = os.path.basename(file_path)
+        date_str = datetime.now().strftime("%Y/%m/%d")
+        remote_path = f"{self.upload_dir}/{date_str}/{filename}"
+
+        self._ensure_path(f"{self.upload_dir}/{date_str}")
+
+        r = requests.get(
+            f"https://cloud-api.yandex.net/v1/disk/resources/upload?path={remote_path}&overwrite=true",
+            headers=self.headers, timeout=10
+        )
+
+        if r.status_code != 200:
+            print(f"Яндекс.Диск: ошибка ссылки HTTP {r.status_code}")
+            return False
+
+        upload_url = r.json()["href"]
+        size_mb = os.path.getsize(file_path) / (1024 * 1024)
+
+        print(f"Яндекс.Диск: {filename} ({size_mb:.0f} MB)")
+
+        try:
+            with open(file_path, 'rb') as f:
+                r = requests.put(upload_url, data=f, timeout=600)
+
+            if r.status_code in (200, 201):
+                return True
+
+            print(f"Ошибка загрузки: HTTP {r.status_code}")
+            return False
+
+        except Exception as e:
+            print(f"Ошибка: {e}")
+            return False
+
+    def _ensure_path(self, path):
+        parts = path.split('/')
+        current = ""
+        for part in parts:
+            if not part:
+                continue
+            current += f"/{part}"
             try:
-                self.current_process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.current_process.kill()
-                self.current_process.wait()
+                requests.put(
+                    f"https://cloud-api.yandex.net/v1/disk/resources?path={current}",
+                    headers=self.headers, timeout=5
+                )
+            except Exception:
+                pass
+
+
+def create_uploader():
+    if STORAGE_TYPE == "yandex":
+        return YandexDiskUploader()
+    return BaseUploader()
+
+
+class UploadWatcher:
+    def __init__(self):
+        self.uploader = create_uploader()
+        self.uploaded = set()
+        self._stop_requested = False
+
+    def run(self):
+        while not self._stop_requested:
+            try:
+                for f in sorted(glob.glob(os.path.join(VIDEO_DIR, "*"))):
+                    if self._stop_requested:
+                        break
+                    if f in self.uploaded or not os.path.isfile(f):
+                        continue
+                    if not self._file_ready(f):
+                        continue
+
+                    if self.uploader.upload(f):
+                        self.uploaded.add(f)
+                        try:
+                            os.remove(f)
+                        except OSError:
+                            pass
+
+                time.sleep(10)
+            except Exception as e:
+                print(f"Ошибка: {e}")
+                time.sleep(30)
+
+    def _file_ready(self, path, stable=3):
+        try:
+            s1 = os.path.getsize(path)
+            time.sleep(stable)
+            return s1 == os.path.getsize(path) and s1 > 0
+        except OSError:
+            return False
+
+    def stop(self):
+        self._stop_requested = True
+        self.uploader.stop()

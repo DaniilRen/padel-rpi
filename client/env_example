@@ -1,0 +1,6 @@
+# client/.env.example
+SEGMENT_MINUTES=2
+STORAGE_TYPE=local
+VIDEO_DIR=/home/pi/gopro_videos
+YANDEX_TOKEN=your_oauth_token_here
+YANDEX_UPLOAD_DIR=GoPro Recordings

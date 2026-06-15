@@ -1,13 +1,10 @@
+# client/uploader.py
 import os
 import time
 import glob
 import requests
 from datetime import datetime
-from config import (
-    VIDEO_DIR, STORAGE_TYPE,
-    YANDEX_TOKEN, YANDEX_WEBDAV_URL, YANDEX_UPLOAD_DIR,
-    WEBDAV_URL, WEBDAV_USER, WEBDAV_PASS
-)
+from config import VIDEO_DIR, STORAGE_TYPE, YANDEX_TOKEN, YANDEX_UPLOAD_DIR
 
 
 class BaseUploader:
@@ -24,47 +21,67 @@ class BaseUploader:
 class YandexDiskUploader(BaseUploader):
     def __init__(self):
         super().__init__()
-        self.base_url = YANDEX_WEBDAV_URL
         self.token = YANDEX_TOKEN
         self.upload_dir = YANDEX_UPLOAD_DIR
-        self.session = requests.Session()
-        self.session.headers.update({"Authorization": f"OAuth {self.token}"})
+        self.headers = {"Authorization": f"OAuth {self.token}"}
         self._ensure_dir()
 
     def _ensure_dir(self):
         try:
-            self.session.request("MKCOL", f"{self.base_url}/{self.upload_dir}", timeout=10)
+            requests.put(
+                f"https://cloud-api.yandex.net/v1/disk/resources?path={self.upload_dir}",
+                headers=self.headers, timeout=10
+            )
         except Exception:
             pass
 
     def upload(self, file_path):
         filename = os.path.basename(file_path)
         date_str = datetime.now().strftime("%Y/%m/%d")
-        url = f"{self.base_url}/{self.upload_dir}/{date_str}/{filename}"
+        remote_path = f"{self.upload_dir}/{date_str}/{filename}"
+
         self._ensure_path(f"{self.upload_dir}/{date_str}")
 
+        r = requests.get(
+            f"https://cloud-api.yandex.net/v1/disk/resources/upload?path={remote_path}&overwrite=true",
+            headers=self.headers, timeout=10
+        )
+
+        if r.status_code != 200:
+            print(f"Яндекс.Диск: ошибка ссылки HTTP {r.status_code}")
+            return False
+
+        upload_url = r.json()["href"]
         size_mb = os.path.getsize(file_path) / (1024 * 1024)
+
         print(f"Яндекс.Диск: {filename} ({size_mb:.0f} MB)")
 
         try:
             with open(file_path, 'rb') as f:
-                r = self.session.put(url, data=f, timeout=600)
+                r = requests.put(upload_url, data=f, timeout=600)
+
             if r.status_code in (200, 201):
                 return True
-            print(f"Ошибка: HTTP {r.status_code}")
+
+            print(f"Ошибка загрузки: HTTP {r.status_code}")
             return False
+
         except Exception as e:
             print(f"Ошибка: {e}")
             return False
 
     def _ensure_path(self, path):
+        parts = path.split('/')
         current = ""
-        for part in path.split('/'):
+        for part in parts:
             if not part:
                 continue
             current += f"/{part}"
             try:
-                self.session.request("MKCOL", f"{self.base_url}{current}", timeout=5)
+                requests.put(
+                    f"https://cloud-api.yandex.net/v1/disk/resources?path={current}",
+                    headers=self.headers, timeout=5
+                )
             except Exception:
                 pass
 
